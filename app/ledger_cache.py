@@ -28,16 +28,21 @@ _cache: dict[str, CachedLedger] = {}
 
 
 def get_ledger(elevator_id: str) -> CachedLedger:
-    """取台账：版本未变则命中缓存；版本变化（或首次）才读库。"""
+    """取台账：版本未变则命中缓存（不重读逐日明细）；版本变化（或首次）才读库。
+
+    版本检查只查 ``ledger_version`` 单行；确需读明细时，版本号与逐日明细在
+    同一个只读快照事务中读出（``load_versioned_ledger``），保证缓存条目本身
+    就是一份完整、已提交、内部一致的台账。
+    """
     current_version = database.get_version(elevator_id)
     with _lock:
         cached = _cache.get(elevator_id)
         if cached is not None and cached.version == current_version:
             return cached
     # 读库放在锁外，避免阻塞其他电梯的查询
-    raw = database.load_ledger(elevator_id)
+    version, raw = database.load_versioned_ledger(elevator_id)
     entry = CachedLedger(
-        version=current_version,
+        version=version,
         dates=raw["dates"],
         minutes=raw["minutes"],
         completed_dates=raw["completed_dates"],
@@ -45,7 +50,7 @@ def get_ledger(elevator_id: str) -> CachedLedger:
     with _lock:
         # 双检：等待读库期间若已被其他线程刷新，保留较新条目
         cached = _cache.get(elevator_id)
-        if cached is None or cached.version <= current_version:
+        if cached is None or cached.version <= entry.version:
             _cache[elevator_id] = entry
         return _cache[elevator_id]
 

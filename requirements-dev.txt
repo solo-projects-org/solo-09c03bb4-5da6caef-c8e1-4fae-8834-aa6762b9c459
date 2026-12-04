@@ -1,0 +1,6 @@
+# 运行测试所需的额外依赖（运行服务本身只需 requirements.txt）
+-r requirements.txt
+pytest>=8
+httpx>=0.27
+# 校验 docker-compose.yml 语法时可选：
+# pyyaml

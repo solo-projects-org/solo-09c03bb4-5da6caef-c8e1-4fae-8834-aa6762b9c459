@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class OutageRow(BaseModel):
@@ -87,3 +87,138 @@ class LedgerSummaryResponse(BaseModel):
     missing_days: int
     maintenance_completed_dates: list[date]
     overall_mean_minutes: Optional[float]
+
+
+# ---------------------------------------------------------------------------
+# 维保商报表编号归属（外报）
+# ---------------------------------------------------------------------------
+
+
+class VendorReportRow(BaseModel):
+    date: date
+    # 外报同样允许 null = 该日报缺报
+    minutes: Optional[int] = Field(default=None, ge=0, le=24 * 60)
+
+
+class VendorReportBatchRequest(BaseModel):
+    vendor_id: str = Field(min_length=1, max_length=64)
+    report_no: str = Field(min_length=1, max_length=128)
+    records: list[VendorReportRow] = Field(min_length=1)
+
+    @field_validator("records")
+    @classmethod
+    def _no_duplicate_dates(cls, value: list[VendorReportRow]) -> list[VendorReportRow]:
+        days = [row.date for row in value]
+        if len(set(days)) != len(days):
+            raise ValueError("同一批外报记录中存在重复日报日期，请合并后再提交")
+        return value
+
+
+class AttributionRow(BaseModel):
+    elevator_id: str = Field(min_length=1, max_length=64)
+    start_date: date  # 含起日
+    end_date: date    # 不含止日
+
+    @model_validator(mode="after")
+    def _half_open_range(self) -> "AttributionRow":
+        if self.end_date <= self.start_date:
+            raise ValueError(
+                "归属区间必须满足 end_date > start_date（含起日、不含止日）"
+            )
+        return self
+
+
+class AttributionReplaceRequest(BaseModel):
+    vendor_id: str = Field(min_length=1, max_length=64)
+    report_no: str = Field(min_length=1, max_length=128)
+    # 空列表 = 整份清空该编号的归属表，已报日报全部迁出有效台账、留在源账
+    attributions: list[AttributionRow] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _no_overlapping_intervals(self) -> "AttributionReplaceRequest":
+        ordered = sorted(self.attributions, key=lambda row: (row.start_date, row.end_date))
+        for prev, cur in zip(ordered, ordered[1:]):
+            # 半开区间：cur.start == prev.end 是首尾相接，合法；严格小于才重叠
+            if cur.start_date < prev.end_date:
+                raise ValueError(
+                    "同一维保商的同一报表编号不能有重叠区间："
+                    f"电梯 {prev.elevator_id} [{prev.start_date}, {prev.end_date}) 与 "
+                    f"电梯 {cur.elevator_id} [{cur.start_date}, {cur.end_date})；"
+                    "含起日、不含止日，首尾相接允许"
+                )
+        return self
+
+
+class AttributionItemOut(BaseModel):
+    elevator_id: str
+    start_date: date
+    end_date: date
+
+
+class AttributionViewResponse(BaseModel):
+    vendor_id: str
+    report_no: str
+    attributions: list[AttributionItemOut]
+
+
+class VendorReportRecordOut(BaseModel):
+    date: date
+    minutes: Optional[int]
+    elevator_id: Optional[str] = None
+    # unattributed=无归属留源账；effective=已入有效台账；direct_priority=原接口直登优先
+    landing_state: str
+
+
+class VendorReportListResponse(BaseModel):
+    vendor_id: str
+    report_no: str
+    total_records: int
+    unattributed_records: int
+    landed_records: int
+    effective_records: int
+    direct_priority_records: int
+    records: list[VendorReportRecordOut]
+
+
+class VendorReportSummaryOut(BaseModel):
+    report_no: str
+    record_count: int
+    landed_count: int
+    attribution_intervals: int
+
+
+class VendorReportsResponse(BaseModel):
+    vendor_id: str
+    reports: list[VendorReportSummaryOut]
+
+
+class VendorCommitResponse(BaseModel):
+    vendor_id: str
+    report_no: str
+    committed_rows: Optional[int] = None
+    replaced_intervals: Optional[int] = None
+    source_records: int
+    landed_records: int
+    effective_records: int
+    direct_priority_records: int
+    unattributed_records: int
+    affected_elevators: list[str]
+    ledger_versions: dict[str, int]
+    message: str
+
+
+class LandingConflictReport(BaseModel):
+    vendor_id: str
+    report_no: str
+
+
+class LandingConflictItem(BaseModel):
+    elevator_id: str
+    report_date: date
+    reports: list[LandingConflictReport]
+
+
+class LandingConflictDetail(BaseModel):
+    code: str = "landing_conflict"
+    message: str
+    conflicts: list[LandingConflictItem]
